@@ -16,6 +16,12 @@
 #define SOLVER_DIAG_LOG_ENABLE 0
 #endif
 
+// Reverse/tendon/boundary guards depend on the calibrated boot-tighten zero.
+// Keep them disabled by default while boot-tighten calibration is being validated.
+#ifndef REVERSE_GUARD_ENABLE
+#define REVERSE_GUARD_ENABLE 0
+#endif
+
 // 由 SystemTask 初始化的全局对象与映射表。
 extern ServoBusManager servoBus0;
 extern ServoBusManager servoBus1;
@@ -93,7 +99,12 @@ static const int32_t kEncoderHalfTurn = kEncoderModulo / 2;
 static const int32_t kEncoderMarginCounts = (kEncoderModulo * 10 + 180) / 360;
 
 // 调试包关注的关节索引列表（仅影响调试输出）。
-static const uint8_t kDebugJointIndices[] = {4, 5, 6, 7};
+// 当前 PID 调参上位机默认针对 bus1 / ID9~12，也就是 J08~J11。
+static const uint8_t kDebugJointIndices[] = {
+    0, 1, 2, 3, 4, 5, 6,
+    7, 8, 9, 10, 11, 12, 13,
+    14, 15, 16, 17, 18, 19, 20
+};
 static const uint8_t kDebugJointCount =
     (uint8_t)(sizeof(kDebugJointIndices) / sizeof(kDebugJointIndices[0]));
 
@@ -109,6 +120,8 @@ static const uint8_t kJoint16DiffFaultCycles = 3;
 
 static const uint32_t kCanBusOfflineTimeoutMs = 300;
 static const uint16_t kEncoderDisconnectRaw = 0xFFFF;
+static const int16_t kOverloadLoadHigh = 235;
+static const uint8_t kOverloadHighCycles = 3;
 
 // 放绳反绕保护阈值（平衡档）。
 static const float kReleaseWindowEnterTargetDeltaDeg = -0.3f;
@@ -127,6 +140,7 @@ static const float kReleaseRecoverTrackErrDeg = 1.5f;
 static const uint8_t kReleaseRecoverStableCycles = 8;
 static const int32_t kTendonGuardReleaseMarginCounts = 0;
 static const float kTendonGuardReleaseAngleEpsDeg = 0.0f;
+static const int32_t kDirectReleaseCommandDeltaCounts = 1;
 
 typedef struct
 {
@@ -153,11 +167,25 @@ static int16_t clampMappedCountForProtocol(int32_t value)
     return (int16_t)value;
 }
 
+static int16_t servoLoadMagnitude(int16_t rawLoad)
+{
+    int16_t mag = rawLoad;
+    if (mag < 0) {
+        mag = -mag;
+    }
+    return (int16_t)(mag & 0x03FF);
+}
+
 static int16_t clampServoPos(int32_t value)
 {
     if (value > 30719) return 30719;
     if (value < -30719) return -30719;
     return (int16_t)value;
+}
+
+static bool isServoAbsSaturated(int32_t value)
+{
+    return (value >= 30000) || (value <= -30000);
 }
 
 static int16_t clampServoSingleTurnRaw(int32_t value)
@@ -241,7 +269,9 @@ static float convertEncoderCountToDeg(int32_t encoderCount)
     return (float)encoderCount * 360.0f / (float)kEncoderModulo;
 }
 
-// 目标角限幅：约束到 [0, angleScope-bottomReserved-topReserved]（度）。
+// 目标角限幅：
+// - 标定后 0deg 为放松端，负目标角没有物理意义，统一钳到 0；
+// - 保留上限保护，避免超过标定可用角范围。
 static float clampJointTargetDegByCalib(float targetDeg, uint8_t jointIndex)
 {
     if (!isfinite(targetDeg)) {
@@ -370,10 +400,23 @@ static bool updateReleaseGuardState(ReleaseGuardState* guard,
                                     int32_t servoPos,
                                     bool inputsValid)
 {
+    // 反绕/异常释放保护状态机。
+    //
+    // 参数含义：
+    // - guard:      当前关节对应的保护状态缓存，记录上一次目标/反馈/舵机位置等信息
+    // - targetDeg:  当前周期的目标关节角（上层希望关节去到哪里）
+    // - actualDeg:  当前周期的实际关节角（来自磁编码器）
+    // - servoPos:   当前周期的舵机绝对位置/累计位置（用于判断舵机是否持续在卷/放）
+    // - inputsValid:本周期输入是否可信；若编码器/舵机反馈异常，则先暂停保护判断
+    //
+    // 返回值：
+    // - true:  当前处于反绕/异常释放故障
+    // - false: 当前未触发故障
     if (!guard) {
         return false;
     }
 
+    // 避免 NaN/Inf 污染状态机，异常浮点一律按 0 处理。
     if (!isfinite(targetDeg)) {
         targetDeg = 0.0f;
     }
@@ -383,6 +426,8 @@ static bool updateReleaseGuardState(ReleaseGuardState* guard,
 
     if (!guard->initialized)
     {
+        // 首次进入时只建立基线，不做故障判定。
+        // 后续周期都将基于“与上次相比变化了多少”来判断是否异常。
         guard->initialized = 1;
         guard->filteredActualDeg = actualDeg;
         guard->prevActualDeg = actualDeg;
@@ -391,14 +436,27 @@ static bool updateReleaseGuardState(ReleaseGuardState* guard,
         return guard->faultActive != 0;
     }
 
+    // targetDelta:
+    //   本周期目标角相对上周期的变化量。
+    //   若显著减小，通常表示“释放/放绳”方向命令开始出现。
     const float targetDelta = targetDeg - guard->prevTargetDeg;
+
+    // actualDeg 来自磁编码器，可能有抖动；先做一阶低通滤波再参与保护判断。
     guard->filteredActualDeg =
         kReleaseFilterAlpha * actualDeg + (1.0f - kReleaseFilterAlpha) * guard->filteredActualDeg;
+
+    // actualDelta:
+    //   本周期实际关节角变化量。
+    //   < 0 说明关节朝“回退/释放”方向移动；
+    //   > 0 说明关节还在朝“正向拉紧”方向移动。
     float actualDelta = guard->filteredActualDeg - guard->prevActualDeg;
     if (fabsf(actualDelta) < kReleaseActualDeadbandDeg) {
         actualDelta = 0.0f;
     }
 
+    // servoDelta:
+    //   舵机位置变化量的绝对值，只关心“舵机是否明显动了”，不关心正负号。
+    //   因为这里的目标是识别：舵机已经持续运动，但关节没有按预期释放。
     int32_t servoDelta = servoPos - guard->prevServoPos;
     if (servoDelta < 0) {
         servoDelta = -servoDelta;
@@ -406,6 +464,8 @@ static bool updateReleaseGuardState(ReleaseGuardState* guard,
 
     if (!inputsValid)
     {
+        // 反馈不可信时，不继续积累本轮保护窗口，避免坏数据误判。
+        // 但不强行清 faultActive，让上层决定是否复位。
         clearReleaseWindowTracking(guard);
         guard->recoverStableCycles = 0;
         guard->initialized = 0;
@@ -415,23 +475,32 @@ static bool updateReleaseGuardState(ReleaseGuardState* guard,
         return guard->faultActive != 0;
     }
 
+    // 进入 release window:
+    //   目标角开始明显减小，说明上层正在做释放/放绳动作。
     if (targetDelta <= kReleaseWindowEnterTargetDeltaDeg) {
         guard->releaseWindowActive = 1;
     }
+    // 退出 release window:
+    //   目标角重新增大，说明又开始拉回/收紧，可以结束本轮释放检测。
     if (targetDelta >= kReleaseWindowExitTargetDeltaDeg) {
         clearReleaseWindowTracking(guard);
     }
 
     if (guard->releaseWindowActive)
     {
+        // 只要处于 release window，就累计“舵机一共走了多少”。
         if (servoDelta > 0) {
             const int32_t remaining = 0x7FFFFFFF - guard->releaseServoAccumCounts;
             guard->releaseServoAccumCounts += (servoDelta > remaining) ? remaining : servoDelta;
         }
+
+        // 只累计关节“朝释放方向”真正回退了多少角度。
         if (actualDelta < 0.0f) {
             guard->actualReturnAccumDeg += -actualDelta;
         }
 
+        // 如果舵机已经明显在释放，但关节反而继续往正向走，
+        // 说明有异常趋势（例如反绕、卡滞、绳路不对）。
         if ((guard->releaseServoAccumCounts >= kReleaseAccumPrecheckCounts) &&
             (actualDelta >= kReleaseForwardDeltaDeg))
         {
@@ -444,6 +513,11 @@ static bool updateReleaseGuardState(ReleaseGuardState* guard,
             guard->forwardAnomalyCycles = 0;
         }
 
+        // 以下是几个故障触发条件，严重程度从高到低可以这样理解：
+        // 1) 舵机释放累计过大（整圈级别） -> 灾难性故障
+        // 2) 舵机释放累计很大（半圈级别） -> 明显异常
+        // 3) 舵机已经释放不少，但关节几乎没回退 -> 疑似空绕/松脱
+        // 4) 舵机释放时，关节连续多周期朝错误方向运动 -> 疑似反绕/受阻
         if (guard->releaseServoAccumCounts >= kReleaseAccumFullTurnCounts) {
             guard->faultActive = 1;
             guard->catastrophicFault = 1;
@@ -459,6 +533,7 @@ static bool updateReleaseGuardState(ReleaseGuardState* guard,
     }
     else
     {
+        // 不在释放窗口时，清空本轮释放检测的累计量，但不主动清 faultActive。
         guard->releaseServoAccumCounts = 0;
         guard->actualReturnAccumDeg = 0.0f;
         guard->forwardAnomalyCycles = 0;
@@ -466,6 +541,9 @@ static bool updateReleaseGuardState(ReleaseGuardState* guard,
 
     if (guard->faultActive && !guard->catastrophicFault)
     {
+        // 非灾难性故障允许自动恢复：
+        // - 若上层重新发出“拉回/收紧”方向命令，可直接尝试解锁
+        // - 或者实际角重新稳定跟踪目标若干周期后自动清故障
         bool clearFault = false;
         if (targetDelta >= kReleaseRecoverPullCmdDeg) {
             clearFault = true;
@@ -485,6 +563,7 @@ static bool updateReleaseGuardState(ReleaseGuardState* guard,
 
         if (clearFault)
         {
+            // 清故障时同步清空本轮释放窗口内的累计状态，避免旧状态残留。
             guard->faultActive = 0;
             guard->releaseWindowActive = 0;
             guard->releaseServoAccumCounts = 0;
@@ -494,6 +573,7 @@ static bool updateReleaseGuardState(ReleaseGuardState* guard,
         }
     }
 
+    // 保存本周期快照，供下个周期计算 delta。
     guard->prevTargetDeg = targetDeg;
     guard->prevActualDeg = guard->filteredActualDeg;
     guard->prevServoPos = servoPos;
@@ -545,11 +625,6 @@ static bool shouldBlockReleaseByTendonGuard(const TaskSharedData_t* sharedData,
     return absNow >= (x1Abs - kTendonGuardReleaseMarginCounts);
 }
 
-// Solver 任务主循环：
-// 1) 读取舵机反馈并上报遥测；
-// 2) 构建关节反馈量与传感器映射量；
-// 3) 执行限幅与双环解算；
-// 4) 根据控制模式与安全状态下发命令。
 void taskSolver(void* parameter)
 {
     TaskSharedData_t* sharedData = (TaskSharedData_t*)parameter;
@@ -574,6 +649,10 @@ void taskSolver(void* parameter)
     resetAllReleaseGuardStates(releaseGuards);
     uint32_t lastReleaseFaultResetToken = sharedData->reverse_release_fault_reset_token;
     sharedData->reverse_release_fault_bitmap = 0;
+    uint8_t overloadHighCounters[SERVO_TOTAL_NUM] = {0};
+    uint32_t lastOverloadFaultResetToken = sharedData->overload_fault_reset_token;
+    sharedData->overload_fault_bitmap = 0;
+    uint32_t lastServoBusDiagMs = 0;
 
 #if SOLVER_DIAG_LOG_ENABLE
     uint32_t lastDiagLogMs = 0;
@@ -587,13 +666,28 @@ void taskSolver(void* parameter)
     uint32_t lastMotorCommandToken = sharedData->motor_command_token;
     uint32_t lastMotorSweepCommandToken = sharedData->motor_sweep_command_token;
     uint32_t lastJointCommandToken = sharedData->joint_command_token;
+    uint32_t lastPidParamsUpdateToken = sharedData->pid_params_update_token;
     uint8_t lastMotorDirectSource = sharedData->motor_direct_command_source;
+    uint8_t debugJointCursor = 0;
     int16_t prevSweepRawTarget[SERVO_TOTAL_NUM] = {0};
     int32_t sweepExpandedTarget[SERVO_TOTAL_NUM] = {0};
     bool sweepAnchorValid[SERVO_TOTAL_NUM] = {false};
+    ServoAngleData_t lastServoAngleData = {};
+    ServoAngleData_t lastServoRawData = {};
+    ServoTelemetryData_t lastServoTelemetryData = {};
+    bool lastControlEnabled = false;
 
     while (1)
     {
+        const uint32_t pidParamsUpdateToken = sharedData->pid_params_update_token;
+        if (pidParamsUpdateToken != lastPidParamsUpdateToken)
+        {
+            float pidParams[2][PID_PARAMETER_NUM];
+            memcpy(pidParams, (const void*)sharedData->pidParams, sizeof(pidParams));
+            angleSolver.setPIDParams(pidParams);
+            lastPidParamsUpdateToken = pidParamsUpdateToken;
+        }
+
         const uint32_t motorCommandToken = sharedData->motor_command_token;
         if (motorCommandToken != lastMotorCommandToken)
         {
@@ -630,6 +724,14 @@ void taskSolver(void* parameter)
             lastReleaseFaultResetToken = releaseFaultResetToken;
         }
 
+        const uint32_t overloadFaultResetToken = sharedData->overload_fault_reset_token;
+        if (overloadFaultResetToken != lastOverloadFaultResetToken)
+        {
+            memset(overloadHighCounters, 0, sizeof(overloadHighCounters));
+            sharedData->overload_fault_bitmap = 0;
+            lastOverloadFaultResetToken = overloadFaultResetToken;
+        }
+
         bool busWritePending[NUM_BUSES] = {false};
         uint8_t readIds[NUM_BUSES][MAX_SERVOS_PER_BUS] = {0};
         uint8_t readCounts[NUM_BUSES] = {0};
@@ -657,15 +759,29 @@ void taskSolver(void* parameter)
         }
         readBusPhase ^= 1;
 
-        ServoAngleData_t servoData;
-        ServoAngleData_t servoRawData;
-        ServoTelemetryData_t telemetryData;
-        memset(&servoData, 0, sizeof(servoData));
-        memset(&servoRawData, 0, sizeof(servoRawData));
-        memset(&telemetryData, 0, sizeof(telemetryData));
+        ServoAngleData_t servoData = lastServoAngleData;
+        ServoAngleData_t servoRawData = lastServoRawData;
+        ServoTelemetryData_t telemetryData = lastServoTelemetryData;
         servoData.timestamp = millis();
         servoRawData.timestamp = servoData.timestamp;
         telemetryData.timestamp = servoData.timestamp;
+
+        for (uint8_t ch = 0; ch < SERVO_TOTAL_NUM; ch++)
+        {
+            const uint8_t bus = motorMap[ch].busIndex;
+            if (bus == readStartBus || bus == (uint8_t)(readStartBus + 1))
+            {
+                servoData.servoAngles[ch] = 0;
+                servoRawData.servoRawPositions[ch] = 0;
+                servoData.onlineStatus[ch] = 0;
+                servoRawData.onlineStatus[ch] = 0;
+                telemetryData.speed[ch] = 0;
+                telemetryData.load[ch] = 0;
+                telemetryData.voltage[ch] = 0;
+                telemetryData.temperature[ch] = 0;
+                telemetryData.onlineStatus[ch] = 0;
+            }
+        }
 
         for (uint8_t ch = 0; ch < SERVO_TOTAL_NUM; ch++)
         {
@@ -687,6 +803,42 @@ void taskSolver(void* parameter)
                 telemetryData.temperature[ch] = fb.temperature;
                 telemetryData.onlineStatus[ch] = 1;
             }
+        }
+
+        lastServoAngleData = servoData;
+        lastServoRawData = servoRawData;
+        lastServoTelemetryData = telemetryData;
+
+        const uint32_t servoBusDiagNowMs = millis();
+        if (servoBusDiagNowMs - lastServoBusDiagMs >= 500)
+        {
+            lastServoBusDiagMs = servoBusDiagNowMs;
+
+            uint8_t busOnlineCounts[NUM_BUSES] = {0};
+            for (uint8_t ch = 0; ch < SERVO_TOTAL_NUM; ch++)
+            {
+                const uint8_t bus = motorMap[ch].busIndex;
+                if (bus >= NUM_BUSES) {
+                    continue;
+                }
+                if (servoData.onlineStatus[ch] != 0) {
+                    busOnlineCounts[bus]++;
+                }
+            }
+
+            Serial.printf(
+                "[SERVO BUS DBG] phase=%u timeout=%u | "
+                "bus0 read=%u online=%u | "
+                "bus1 read=%u online=%u | "
+                "bus2 read=%u online=%u | "
+                "bus3 read=%u online=%u\r\n",
+                (unsigned)readBusPhase,
+                (unsigned)servoBus0.getSyncReadTimeoutMs(),
+                (unsigned)readCounts[0], (unsigned)busOnlineCounts[0],
+                (unsigned)readCounts[1], (unsigned)busOnlineCounts[1],
+                (unsigned)readCounts[2], (unsigned)busOnlineCounts[2],
+                (unsigned)readCounts[3], (unsigned)busOnlineCounts[3]
+            );
         }
 
         if (sharedData->servoAngleQueue) {
@@ -712,8 +864,52 @@ void taskSolver(void* parameter)
             prevMotorOnline[ch] = onlineNow;
         }
 
-        // 过载保护逻辑当前关闭，但保留协议状态字段的输出兼容性。
-        sharedData->overload_fault_bitmap = 0;
+        uint32_t overloadFaultBitmap = sharedData->overload_fault_bitmap;
+        if (sharedData->control_enabled != 0)
+        {
+            for (uint8_t ch = 0; ch < SERVO_TOTAL_NUM; ch++)
+            {
+                const uint32_t bit = (1UL << ch);
+                if ((overloadFaultBitmap & bit) != 0) {
+                    continue;
+                }
+
+                if (servoData.onlineStatus[ch] == 0)
+                {
+                    overloadHighCounters[ch] = 0;
+                    continue;
+                }
+
+                const int16_t loadMag = servoLoadMagnitude(telemetryData.load[ch]);
+                if (loadMag >= kOverloadLoadHigh)
+                {
+                    if (overloadHighCounters[ch] < 255) {
+                        overloadHighCounters[ch]++;
+                    }
+                    if (overloadHighCounters[ch] >= kOverloadHighCycles)
+                    {
+                        overloadFaultBitmap |= bit;
+                        Serial.printf("[OVERLOAD] fault M%02u bus%u id%u load=%d/%d cycles=%u abs=%ld\r\n",
+                                      ch,
+                                      (unsigned)motorMap[ch].busIndex,
+                                      (unsigned)motorMap[ch].servoID,
+                                      loadMag,
+                                      kOverloadLoadHigh,
+                                      (unsigned)overloadHighCounters[ch],
+                                      (long)servoData.servoAngles[ch]);
+                    }
+                }
+                else
+                {
+                    overloadHighCounters[ch] = 0;
+                }
+            }
+        }
+        else
+        {
+            memset(overloadHighCounters, 0, sizeof(overloadHighCounters));
+        }
+        sharedData->overload_fault_bitmap = overloadFaultBitmap;
 
         // 阶段3：从舵机反馈构建“关节侧”绝对位置（闭环输入）。
         memset(absolutePosition, 0, sizeof(absolutePosition));
@@ -831,6 +1027,51 @@ void taskSolver(void* parameter)
         }
         const bool hostControlEnabled = (sharedData->control_enabled != 0);
         const bool controlEnabled = hostControlEnabled;
+        const uint32_t jointPidEnableMask = sharedData->joint_pid_enable_mask;
+        const bool jointPidMaskActive = (jointPidEnableMask != 0);
+        const bool controlRisingEdge = controlEnabled && !lastControlEnabled;
+
+        if (controlRisingEdge && sharedData->control_mode == CONTROL_MODE_DIRECT_MOTOR)
+        {
+            // Safety hold on ENABLE: never execute stale direct-motor targets from a prior session.
+            for (uint8_t ch = 0; ch < SERVO_TOTAL_NUM; ch++) {
+                if (isServoAbsSaturated(servoData.servoAngles[ch])) {
+                    sweepAnchorValid[ch] = false;
+                    continue;
+                }
+                sharedData->motorTargetRaw[ch] = servoData.servoAngles[ch];
+                sharedData->motorSweepTargetRaw[ch] = clampServoSingleTurnRaw(servoData.servoAngles[ch]);
+                sweepExpandedTarget[ch] = servoData.servoAngles[ch];
+                prevSweepRawTarget[ch] = clampServoSingleTurnRaw(servoData.servoAngles[ch]);
+                sweepAnchorValid[ch] = true;
+            }
+            sharedData->motor_command_token++;
+            sharedData->motor_sweep_command_token++;
+            sharedData->motor_direct_command_generation++;
+            sharedData->motor_direct_command_source = MOTOR_DIRECT_SOURCE_ABSOLUTE;
+#if SOLVER_DIAG_LOG_ENABLE
+            Serial.println("[Solver] ENABLE hold current direct-motor targets");
+#endif
+        }
+        else if (controlRisingEdge && sharedData->control_mode == CONTROL_MODE_JOINT)
+        {
+            // Safety hold on ENABLE: joint targets start from the measured pose, not from zero.
+            if (xSemaphoreTake(sharedData->targetAnglesMutex, pdMS_TO_TICKS(10)) == pdTRUE)
+            {
+                for (uint8_t jointIndex = 0; jointIndex < ENCODER_TOTAL_NUM; jointIndex++) {
+                    if (mappedData.validFlags[jointIndex] != 0) {
+                        sharedData->targetAngles[jointIndex] = magAngles[jointIndex];
+                        localTargets[jointIndex] = magAngles[jointIndex];
+                    }
+                }
+                xSemaphoreGive(sharedData->targetAnglesMutex);
+                sharedData->joint_command_token++;
+            }
+#if SOLVER_DIAG_LOG_ENABLE
+            Serial.println("[Solver] ENABLE hold current joint targets");
+#endif
+        }
+        lastControlEnabled = controlEnabled;
 
         // 仅关节控制模式下执行角度限幅（直控模式透传原始目标）。
         if (sharedData->control_mode == CONTROL_MODE_JOINT) {
@@ -855,15 +1096,18 @@ void taskSolver(void* parameter)
                         continue;
                     }
 
-                    const bool isJoint16Motor =
-                        ((int)ch == joint16PrimaryCh) || ((int)ch == joint16SecondaryCh);
-                    if (joint16DualFault && isJoint16Motor)
+                    if ((sharedData->overload_fault_bitmap & (1UL << ch)) != 0)
                     {
                         if (pBus->isOnline(id)) {
                             const int16_t holdPos = clampServoPos(servoData.servoAngles[ch]);
                             pBus->setTarget(id, holdPos, SERVO_TARGET_SPEED_DEFAULT, SERVO_TARGET_ACC_DEFAULT);
                             busWritePending[bus] = true;
                         }
+                        continue;
+                    }
+
+                    if (isServoAbsSaturated(servoData.servoAngles[ch])) {
+                        sweepAnchorValid[ch] = false;
                         continue;
                     }
 
@@ -897,6 +1141,27 @@ void taskSolver(void* parameter)
                     } else {
                         sweepAnchorValid[ch] = false;
                     }
+
+                    // Direct-motor bring-up note:
+                    // The original block below held M16/M17 whenever joint16DualFault was active.
+                    // That is safe for paired antagonist control, but it also prevents single-motor
+                    // direct tests such as:
+                    //   python thumb_j16_feedback_cli.py mplus --motor 17 ...
+                    // Keep the original logic here for reference, but leave it disabled during
+                    // single-motor wiring/direction/load verification.
+                    //
+                    // const bool isJoint16Motor =
+                    //     ((int)ch == joint16PrimaryCh) || ((int)ch == joint16SecondaryCh);
+                    // if (joint16DualFault && isJoint16Motor)
+                    // {
+                    //     if (pBus->isOnline(id)) {
+                    //         const int16_t holdPos = clampServoPos(servoData.servoAngles[ch]);
+                    //         pBus->setTarget(id, holdPos, SERVO_TARGET_SPEED_DEFAULT, SERVO_TARGET_ACC_DEFAULT);
+                    //         busWritePending[bus] = true;
+                    //     }
+                    //     continue;
+                    // }
+
                     pBus->setTarget(id, targetPos, SERVO_TARGET_SPEED_DEFAULT, SERVO_TARGET_ACC_DEFAULT);
                     busWritePending[bus] = true;
                 }
@@ -914,6 +1179,12 @@ void taskSolver(void* parameter)
                 const bool servoOnline = (jointMotorCh >= 0) && (servoData.onlineStatus[jointMotorCh] != 0);
                 const bool mappedValid = canBusOnline && (mappedData.validFlags[jointIndex] != 0);
                 const bool guardInputsValid = servoOnline && mappedValid;
+                const bool overloadFaultActive =
+                    ((jointMotorCh >= 0) &&
+                     ((sharedData->overload_fault_bitmap & (1UL << (uint8_t)jointMotorCh)) != 0)) ||
+                    ((jointIndex == kJoint16Index) &&
+                     (joint16SecondaryCh >= 0) &&
+                     ((sharedData->overload_fault_bitmap & (1UL << (uint8_t)joint16SecondaryCh)) != 0));
                 bool releaseFaultActive = false;
                 bool holdByTendonGuard = false;
 
@@ -921,26 +1192,39 @@ void taskSolver(void* parameter)
                 {
                     const int32_t servoPos =
                         (jointMotorCh >= 0) ? servoData.servoAngles[jointMotorCh] : absolutePosition[jointIndex];
-                    releaseFaultActive = updateReleaseGuardState(&releaseGuards[jointIndex],
-                                                                 localTargets[jointIndex],
-                                                                 magAngles[jointIndex],
-                                                                 servoPos,
-                                                                 guardInputsValid);
-                    holdByTendonGuard = shouldBlockReleaseByTendonGuard(
-                        sharedData,
-                        jointIndex,
-                        localTargets[jointIndex],
-                        magAngles[jointIndex],
-                        absolutePosition[jointIndex],
-                        guardInputsValid
-                    );
+#if REVERSE_GUARD_ENABLE
+                    // Reverse/tendon guards use calibrated magnetic-encoder
+                    // joint angles, so they must stay inactive until this
+                    // joint has a valid boot/manual calibration result.
+                    const bool reverseGuardCalibrationReady = g_jointCalibResult[jointIndex].success;
+                    if (controlEnabled && reverseGuardCalibrationReady) {
+                        releaseFaultActive = updateReleaseGuardState(&releaseGuards[jointIndex],
+                                                                     localTargets[jointIndex],
+                                                                     magAngles[jointIndex],
+                                                                     servoPos,
+                                                                     guardInputsValid);
+                        holdByTendonGuard = shouldBlockReleaseByTendonGuard(
+                            sharedData,
+                            jointIndex,
+                            localTargets[jointIndex],
+                            magAngles[jointIndex],
+                            absolutePosition[jointIndex],
+                            guardInputsValid
+                        );
+                    }
+#else
+                    (void)servoPos;
+#endif
                 }
 
                 bool emergency =
                     (!controlEnabled) ||
-                    shouldEmergencyStop(canBusOnline, sensorData, mappedData, jointIndex);
+                    shouldEmergencyStop(canBusOnline, sensorData, mappedData, jointIndex) ||
+                    overloadFaultActive;
                 if (jointIndex == kJoint16Index) {
-                    emergency = emergency || joint16DualFault;
+                    // Keep reporting joint16DualFault, but do not block the thumb
+                    // antagonist feedback test path here. The CLI test starts from
+                    // the current J16 angle so M16/M17 can be brought up safely.
                 } else {
                     emergency = emergency || releaseFaultActive || holdByTendonGuard;
                 }
@@ -956,6 +1240,36 @@ void taskSolver(void* parameter)
                 if (!controlEnabled)
                 {
                     // 未收到明确 START 前，不向舵机发送任何保持/控制命令。
+                    continue;
+                }
+
+                if (jointPidMaskActive && ((jointPidEnableMask & (1UL << jointIndex)) == 0))
+                {
+                    // Single-joint PID test mode: only selected joints run PID.
+                    // Non-selected joints are actively held at current absolute
+                    // position so stale PID targets cannot move the rest of the hand.
+                    if (pBus->isOnline(id)) {
+                        const int16_t holdPos = clampServoPos(absolutePosition[jointIndex]);
+                        pBus->setTarget(id, holdPos, SERVO_TARGET_SPEED_DEFAULT, SERVO_TARGET_ACC_DEFAULT);
+                        busWritePending[bus] = true;
+                        jointCmdPos[jointIndex] = holdPos;
+                        jointCmdValid[jointIndex] = 1;
+                    }
+
+                    if (jointIndex == kJoint16Index) {
+                        ServoBusManager* pSecBus = getBusByIndex(joint16SecondaryMotor.busIndex);
+                        if (pSecBus && pSecBus->isOnline(joint16SecondaryMotor.servoID)) {
+                            const int secCh = findMotorChannel(joint16SecondaryMotor.busIndex, joint16SecondaryMotor.servoID);
+                            const int16_t holdSec = (secCh >= 0) ? clampServoPos(servoData.servoAngles[secCh]) : 0;
+                            pSecBus->setTarget(
+                                joint16SecondaryMotor.servoID,
+                                holdSec,
+                                SERVO_TARGET_SPEED_DEFAULT,
+                                SERVO_TARGET_ACC_DEFAULT
+                            );
+                            busWritePending[joint16SecondaryMotor.busIndex] = true;
+                        }
+                    }
                     continue;
                 }
 
@@ -1037,14 +1351,24 @@ void taskSolver(void* parameter)
             }
         }
 
-        sharedData->reverse_release_fault_bitmap = buildReleaseFaultBitmap(releaseGuards);
+        sharedData->reverse_release_fault_bitmap =
+#if REVERSE_GUARD_ENABLE
+            buildReleaseFaultBitmap(releaseGuards);
+#else
+            0;
+#endif
 
         if (sharedData->jointDebugQueue)
         {
             // 调试上报：发送指定关节的目标/反馈/PID 输出与命令位置。
-            for (uint8_t di = 0; di < kDebugJointCount; di++)
+            const uint8_t jointIndex = kDebugJointIndices[debugJointCursor];
+            debugJointCursor++;
+            if (debugJointCursor >= kDebugJointCount) {
+                debugJointCursor = 0;
+            }
+
+            if (jointIndex < ENCODER_TOTAL_NUM)
             {
-                const uint8_t jointIndex = kDebugJointIndices[di];
                 JointDebugData_t debugData;
                 memset(&debugData, 0, sizeof(debugData));
                 debugData.jointIndex = jointIndex;

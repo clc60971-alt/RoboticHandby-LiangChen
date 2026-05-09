@@ -15,10 +15,6 @@
 #define ENCODER_TOTAL_NUM 21
 // 舵机通道数（joint16 使用双舵机）。
 #define SERVO_TOTAL_NUM 22
-#define TACTILE_GROUP_NUM 5
-#define TACTILE_SENSOR_PER_GROUP 3
-#define TACTILE_AXIS_NUM 3
-#define TACTILE_SUMMARY_BYTES (TACTILE_GROUP_NUM * TACTILE_SENSOR_PER_GROUP * TACTILE_AXIS_NUM)
 
 // 求解器输出控制模式。
 #define CONTROL_MODE_JOINT 0
@@ -115,13 +111,6 @@ typedef struct {
 } JointDebugData_t;
 
 typedef struct {
-    uint8_t values[TACTILE_SUMMARY_BYTES];
-    uint8_t seq;
-    uint32_t timestamp;
-    bool isValid;
-} RemoteTactileData_t;
-
-typedef struct {
     QueueHandle_t cmdQueue;
     QueueHandle_t statusQueue;
     QueueHandle_t canTxQueue;
@@ -131,10 +120,11 @@ typedef struct {
     QueueHandle_t servoTelemetryQueue;
     QueueHandle_t mappedAngleQueue;
     QueueHandle_t jointDebugQueue;
-    QueueHandle_t tactileQueue;
 
     float targetAngles[ENCODER_TOTAL_NUM];
     SemaphoreHandle_t targetAnglesMutex;
+    float pidParams[2][6];
+    volatile uint32_t pid_params_update_token;
 
     // 直控舵机模式目标缓存，按电机通道索引（0..21）对齐，语义为单圈原始位置计数。
     int32_t motorTargetRaw[SERVO_TOTAL_NUM];
@@ -147,6 +137,8 @@ typedef struct {
     // 上位机每次下发新的关节角目标时自增，用于解除热插拔保持锁存。
     volatile uint32_t joint_command_token;
     // 最近一次直控命令的统一序号和来源，用于判定当前由哪种直控语义生效。
+    // Joint PID test mask: 0 = normal all-joint mode; non-zero = only bit i joints run PID.
+    volatile uint32_t joint_pid_enable_mask;
     volatile uint32_t motor_direct_command_generation;
     volatile uint8_t motor_direct_command_source;
 

@@ -20,6 +20,7 @@ TaskSharedData_t sharedData;
 TaskHandle_t taskUpperCommHandle = NULL;
 TaskHandle_t taskCanCommHandle = NULL;
 TaskHandle_t taskSolverHandle = NULL;
+TaskHandle_t taskCalibrationHandle = NULL;
 
 // 4 路舵机总线管理器实例，物理接线与 jointMap 对应。
 ServoBusManager servoBus0;
@@ -34,7 +35,7 @@ AngleSolver angleSolver;
 JointMapItem jointMap[ENCODER_TOTAL_NUM] = {
     {0, 1},  {0, 2},  {0, 3},  {0, 4},
     {0, 5},  {0, 6},  {1, 7},  {2, 8},
-    {1, 9},  {1, 10}, {1, 11}, {1, 12},
+    {1, 11}, {1, 10}, {1, 9},  {1, 12},
     {2, 13}, {2, 14}, {2, 15}, {2, 16},
     {3, 17}, {3, 19}, {3, 20}, {3, 21}, {3, 22}
 };
@@ -89,14 +90,13 @@ void System_Init() {
     sharedData.servoRawQueue = xQueueCreate(1, sizeof(ServoAngleData_t));
     sharedData.servoTelemetryQueue = xQueueCreate(1, sizeof(ServoTelemetryData_t));
     sharedData.mappedAngleQueue = xQueueCreate(1, sizeof(MappedAngleData_t));
-    sharedData.jointDebugQueue = xQueueCreate(8, sizeof(JointDebugData_t));
-    sharedData.tactileQueue = xQueueCreate(1, sizeof(RemoteTactileData_t));
+    sharedData.jointDebugQueue = xQueueCreate(32, sizeof(JointDebugData_t));
 
     if (!sharedData.cmdQueue || !sharedData.statusQueue ||
         !sharedData.canRxQueue || !sharedData.canTxQueue ||
         !sharedData.servoAngleQueue || !sharedData.servoRawQueue ||
         !sharedData.servoTelemetryQueue || !sharedData.mappedAngleQueue ||
-        !sharedData.jointDebugQueue || !sharedData.tactileQueue) {
+        !sharedData.jointDebugQueue) {
         // 资源不足时停在此处，避免系统在不完整状态下继续运行。
         while (1) {}
     }
@@ -108,12 +108,15 @@ void System_Init() {
         while (1) {}
     }
     memset(sharedData.targetAngles, 0, sizeof(sharedData.targetAngles));
+    memset(sharedData.pidParams, 0, sizeof(sharedData.pidParams));
     memset(sharedData.motorTargetRaw, 0, sizeof(sharedData.motorTargetRaw));
     memset(sharedData.motorSweepTargetRaw, 0, sizeof(sharedData.motorSweepTargetRaw));
     memset(sharedData.calib_zero_raw_cache, 0, sizeof(sharedData.calib_zero_raw_cache));
     sharedData.motor_command_token = 0;
     sharedData.motor_sweep_command_token = 0;
     sharedData.joint_command_token = 0;
+    sharedData.joint_pid_enable_mask = 0;
+    sharedData.pid_params_update_token = 0;
     sharedData.motor_direct_command_generation = 0;
     sharedData.motor_direct_command_source = MOTOR_DIRECT_SOURCE_NONE;
     sharedData.control_enabled = 0;
@@ -153,6 +156,7 @@ void System_Init() {
         {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 30719.0f}
     };
     angleSolver.setPIDParams(pidConfigs);
+    memcpy(sharedData.pidParams, pidConfigs, sizeof(pidConfigs));
 
     // 7) 当前测试阶段：禁用自动标定动作，使用手动配置入口。
     initManualCalibrationForTest();
@@ -177,7 +181,18 @@ void System_Init() {
         &taskCanCommHandle
     );
 
-    // 10) 创建角度求解与执行任务。
+    // 10) Create calibration task. It is normally idle unless the bench-test
+    // enable flag in CalibrationTask.cpp is set.
+    xTaskCreate(
+        taskServoCalibration,
+        "Calibration",
+        CALIB_TASK_STACK_SIZE,
+        &sharedData,
+        TASK_CALIB_PRIORITY,
+        &taskCalibrationHandle
+    );
+
+    // 11) 创建角度求解与执行任务。
     xTaskCreate(
         taskSolver,
         "Solver",

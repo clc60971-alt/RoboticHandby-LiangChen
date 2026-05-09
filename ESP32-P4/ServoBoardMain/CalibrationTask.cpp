@@ -1,5 +1,6 @@
 #include "CalibrationTask.h"
 
+#include <math.h>
 #include <string.h>
 
 #include "AngleSolver.h"
@@ -72,6 +73,23 @@ static const int32_t kManualEncoderMax[kTestJointCount] = {
 static const int32_t kEncoderModulo = 16384;
 static const int32_t kEncoderHalfTurn = kEncoderModulo / 2;
 
+// Boot tighten calibration trial:
+// Set to 1 only for a controlled bench test; startup will move the selected servo.
+static const uint8_t kBootTightenCalibrationEnable = 1;
+static const uint8_t kBootTightenJointIndex = 10;  // J10 / M08 in the current test map.
+static const uint32_t kBootTightenMaxSearchMs = 20000;
+static const int32_t kBootTightenMaxTravelCounts = 8000;
+static const int32_t kBootTightenSpeedCountsPerSec = 400;
+static const uint16_t kBootTightenServoSpeed = 400;
+static const uint8_t kBootTightenServoAcc = 20;
+static const uint32_t kBootTightenLoopMs = 20;
+static const uint32_t kBootTightenWindowMs = 200;
+static const int32_t kBootTightenWindowServoDeltaCounts = 50;
+static const float kBootTightenFollowArmDeg = 5.0f;
+static const float kBootTightenStallActualDeg = 0.5f;
+static const int16_t kBootTightenLoadHigh = 175;
+static const uint32_t kBootTightenTraceMs = 200;
+
 // 按安装方向统一编码器原始值方向，输出范围 [0, modulo)。
 static int32_t orientEncoderRaw(uint16_t rawValue, int8_t direction) {
     int32_t oriented = (int32_t)rawValue & (kEncoderModulo - 1);
@@ -79,6 +97,33 @@ static int32_t orientEncoderRaw(uint16_t rawValue, int8_t direction) {
         oriented = (kEncoderModulo - oriented) & (kEncoderModulo - 1);
     }
     return oriented;
+}
+
+static float encoderDeltaToDeg(int32_t encoderDelta) {
+    return (float)encoderDelta * 360.0f / (float)kEncoderModulo;
+}
+
+static int16_t servoLoadMagnitude(int16_t rawLoad) {
+    int16_t mag = rawLoad;
+    if (mag < 0) {
+        mag = -mag;
+    }
+    // Feetech load may encode direction in bit 10. Keep only magnitude.
+    return (int16_t)(mag & 0x03FF);
+}
+
+static int16_t clampToServoPos(int32_t value);
+
+static void holdServoAtCurrentPosition(ServoBusManager* pBus,
+                                       uint8_t servoId,
+                                       int32_t currentAbs,
+                                       uint16_t speed,
+                                       uint8_t acc) {
+    if (!pBus) {
+        return;
+    }
+    pBus->setTarget(servoId, clampToServoPos(currentAbs), speed, acc);
+    pBus->syncWriteAll();
 }
 
 // 将 busIndex 映射为总线对象；非法索引返回 NULL。
@@ -282,6 +327,19 @@ bool runSingleJointCalibration(TaskSharedData_t* sharedData,
 
     bool seenBelowThreshold = false;
     const uint32_t searchBeginMs = millis();
+    uint32_t lastCalibLogMs = searchBeginMs;
+
+    Serial.printf("[CALIB] START J%02u bus%u id%u startPos=%d step=%d speed=%u acc=%u settle=%u loadThreshold=%d maxSearchMs=%lu\n",
+                  jointIndex,
+                  bus,
+                  servoId,
+                  commandPos,
+                  cfg.tightenStep,
+                  cfg.tightenSpeed,
+                  cfg.tightenAcc,
+                  cfg.settleMs,
+                  cfg.loadThreshold,
+                  (unsigned long)cfg.maxSearchMs);
 
     while (millis() - searchBeginMs < cfg.maxSearchMs) {
         // 每轮按 tightenStep 推进一步，0 步长会被强制为 1，避免死循环。
@@ -302,6 +360,17 @@ bool runSingleJointCalibration(TaskSharedData_t* sharedData,
         vTaskDelay(pdMS_TO_TICKS(cfg.settleMs));
 
         const int16_t load = pBus->readLoad(servoId);
+        const uint32_t nowMs = millis();
+        if ((nowMs - lastCalibLogMs) >= 250) {
+            lastCalibLogMs = nowMs;
+            Serial.printf("[CALIB] TRACE J%02u pos=%d load=%d threshold=%d seenBelow=%u elapsed=%lu\n",
+                          jointIndex,
+                          commandPos,
+                          load,
+                          cfg.loadThreshold,
+                          seenBelowThreshold ? 1 : 0,
+                          (unsigned long)(nowMs - searchBeginMs));
+        }
         // 采用“先低后高”的边沿触发，降低启动瞬态噪声导致的误判概率。
         if (load < cfg.loadThreshold) {
             seenBelowThreshold = true;
@@ -310,6 +379,9 @@ bool runSingleJointCalibration(TaskSharedData_t* sharedData,
         if (seenBelowThreshold && load >= cfg.loadThreshold) {
             int32_t encoderMax = 0;
             if (!readLatestEncoderRaw(sharedData, jointIndex, &encoderMax)) {
+                Serial.printf("[CALIB] FAIL J%02u loadTrigger=%d but encoder unavailable\n",
+                              jointIndex,
+                              load);
                 return false;
             }
 
@@ -317,6 +389,15 @@ bool runSingleJointCalibration(TaskSharedData_t* sharedData,
             out->offset = encoderMax - cfg.angleScope + cfg.bottomReserved;
             out->angleMax = cfg.angleScope - cfg.bottomReserved - cfg.topReserved;
             out->success = true;
+            Serial.printf("[CALIB] SUCCESS J%02u bus%u id%u pos=%d load=%d encoderMax=%ld offset=%ld angleMax=%ld\n",
+                          jointIndex,
+                          bus,
+                          servoId,
+                          commandPos,
+                          load,
+                          (long)out->encoderMax,
+                          (long)out->offset,
+                          (long)out->angleMax);
 
             // 标定成功后尝试回退到预留角；即使回退失败，也保持成功结果。
             moveJointToReserved(sharedData, pBus, servoId, jointIndex, cfg, out->offset);
@@ -324,13 +405,236 @@ bool runSingleJointCalibration(TaskSharedData_t* sharedData,
         }
     }
 
+    Serial.printf("[CALIB] FAIL J%02u timeout after %lu ms\n",
+                  jointIndex,
+                  (unsigned long)(millis() - searchBeginMs));
+    return false;
+}
+
+static bool runBootTightenCalibration(TaskSharedData_t* sharedData, uint8_t jointIndex) {
+    if (!sharedData || jointIndex >= ENCODER_TOTAL_NUM) {
+        Serial.println("[BOOT TIGHTEN] invalid sharedData or joint index");
+        return false;
+    }
+
+    const uint8_t bus = jointMap[jointIndex].busIndex;
+    const uint8_t servoId = jointMap[jointIndex].servoID;
+    ServoBusManager* pBus = getBusByIndex(bus);
+    if (!pBus) {
+        Serial.println("[BOOT TIGHTEN] invalid servo bus");
+        return false;
+    }
+
+    const uint8_t ids[] = {servoId};
+    if (pBus->syncReadPositions(ids, 1) <= 0 || !pBus->isOnline(servoId)) {
+        Serial.printf("[BOOT TIGHTEN] M%02u/J%02u servo offline\n", servoId - 1, jointIndex);
+        return false;
+    }
+
+    int32_t startEncoder = 0;
+    if (!readLatestEncoderRaw(sharedData, jointIndex, &startEncoder)) {
+        Serial.printf("[BOOT TIGHTEN] J%02u encoder unavailable\n", jointIndex);
+        return false;
+    }
+
+    const int32_t startAbs = pBus->getAbsolutePosition(servoId);
+    int32_t commandAbs = startAbs;
+    int32_t windowStartAbs = startAbs;
+    int32_t windowStartEncoder = startEncoder;
+    uint32_t windowStartMs = millis();
+    uint32_t lastCommandMs = windowStartMs;
+    const uint32_t beginMs = windowStartMs;
+    int32_t commandRemainder = 0;
+    bool followArmed = false;
+    uint32_t lastTraceMs = beginMs;
+
+    Serial.printf("[BOOT TIGHTEN] start M%02u J%02u bus%u id%u abs=%ld speed=%ld cps servoSpeed=%u acc=%u windowMs=%lu winAbs>=%ld stallDeg<=%.3f loadHigh>=%d followArmDeg=%.3f\n",
+                  servoId - 1,
+                  jointIndex,
+                  bus,
+                  servoId,
+                  (long)startAbs,
+                  (long)kBootTightenSpeedCountsPerSec,
+                  kBootTightenServoSpeed,
+                  kBootTightenServoAcc,
+                  (unsigned long)kBootTightenWindowMs,
+                  (long)kBootTightenWindowServoDeltaCounts,
+                  kBootTightenStallActualDeg,
+                  kBootTightenLoadHigh,
+                  kBootTightenFollowArmDeg);
+
+    while ((millis() - beginMs) < kBootTightenMaxSearchMs) {
+        const uint32_t nowMs = millis();
+        const uint32_t dtMs = nowMs - lastCommandMs;
+        if (dtMs >= kBootTightenLoopMs) {
+            const int32_t stepNumerator =
+                (int32_t)dtMs * kBootTightenSpeedCountsPerSec + commandRemainder;
+            const int32_t stepCounts = stepNumerator / 1000;
+            commandRemainder = stepNumerator % 1000;
+            if (stepCounts > 0) {
+                commandAbs += stepCounts;
+                pBus->setTarget(servoId,
+                                clampToServoPos(commandAbs),
+                                kBootTightenServoSpeed,
+                                kBootTightenServoAcc);
+                pBus->syncWriteAll();
+            }
+            lastCommandMs = nowMs;
+        }
+
+        if (pBus->syncReadPositions(ids, 1) <= 0 || !pBus->isOnline(servoId)) {
+            holdServoAtCurrentPosition(pBus, servoId, commandAbs, kBootTightenServoSpeed, kBootTightenServoAcc);
+            Serial.printf("[BOOT TIGHTEN] stop: M%02u offline\n", servoId - 1);
+            return false;
+        }
+
+        int32_t currentEncoder = 0;
+        if (!readLatestEncoderRaw(sharedData, jointIndex, &currentEncoder)) {
+            holdServoAtCurrentPosition(pBus,
+                                       servoId,
+                                       pBus->getAbsolutePosition(servoId),
+                                       kBootTightenServoSpeed,
+                                       kBootTightenServoAcc);
+            Serial.printf("[BOOT TIGHTEN] stop: J%02u encoder lost\n", jointIndex);
+            return false;
+        }
+
+        const int32_t currentAbs = pBus->getAbsolutePosition(servoId);
+        const int32_t totalAbsDelta = currentAbs - startAbs;
+        const float totalAngleDeltaDeg =
+            fabsf(encoderDeltaToDeg(wrapEncoderDelta(currentEncoder, startEncoder)));
+        const int16_t loadRaw = pBus->getFeedback(servoId).load;
+        const int16_t loadMag = servoLoadMagnitude(loadRaw);
+
+        if ((nowMs - lastTraceMs) >= kBootTightenTraceMs) {
+            lastTraceMs = nowMs;
+            Serial.printf("[BOOT TIGHTEN] TRACE M%02u J%02u cmd=%ld abs=%ld total_abs=%ld total_deg=%.3f rawLoad=%d loadMag=%d armed=%u elapsed=%lu\n",
+                          servoId - 1,
+                          jointIndex,
+                          (long)commandAbs,
+                          (long)currentAbs,
+                          (long)totalAbsDelta,
+                          totalAngleDeltaDeg,
+                          loadRaw,
+                          loadMag,
+                          followArmed ? 1 : 0,
+                          (unsigned long)(nowMs - beginMs));
+        }
+
+        if (!followArmed && totalAngleDeltaDeg >= kBootTightenFollowArmDeg) {
+            followArmed = true;
+            windowStartAbs = currentAbs;
+            windowStartEncoder = currentEncoder;
+            windowStartMs = nowMs;
+            Serial.printf("[BOOT TIGHTEN] FOLLOW_ARMED M%02u J%02u abs=%ld angle_delta=%.3f load=%d\n",
+                          servoId - 1,
+                          jointIndex,
+                          (long)currentAbs,
+                          totalAngleDeltaDeg,
+                          loadMag);
+        }
+
+        if (totalAbsDelta >= kBootTightenMaxTravelCounts) {
+            holdServoAtCurrentPosition(pBus, servoId, currentAbs, kBootTightenServoSpeed, kBootTightenServoAcc);
+            Serial.printf("[BOOT TIGHTEN] stop: max travel M%02u J%02u abs=%ld angle_delta=%.3f load=%d\n",
+                          servoId - 1,
+                          jointIndex,
+                          (long)currentAbs,
+                          totalAngleDeltaDeg,
+                          loadMag);
+            return false;
+        }
+
+        if (followArmed && (nowMs - windowStartMs) >= kBootTightenWindowMs) {
+            const int32_t windowAbsDelta = currentAbs - windowStartAbs;
+            const float windowAngleDeltaDeg =
+                fabsf(encoderDeltaToDeg(wrapEncoderDelta(currentEncoder, windowStartEncoder)));
+            const bool servoStillTightening = windowAbsDelta >= kBootTightenWindowServoDeltaCounts;
+            const bool angleStalled = windowAngleDeltaDeg <= kBootTightenStallActualDeg;
+            const bool loadHigh = loadMag >= kBootTightenLoadHigh;
+
+            Serial.printf("[BOOT TIGHTEN] CHECK M%02u J%02u abs=%ld win_abs=%ld/%ld win_deg=%.3f/%.3f rawLoad=%d load=%d/%d cond servo=%u angle=%u load=%u\n",
+                          servoId - 1,
+                          jointIndex,
+                          (long)currentAbs,
+                          (long)windowAbsDelta,
+                          (long)kBootTightenWindowServoDeltaCounts,
+                          windowAngleDeltaDeg,
+                          kBootTightenStallActualDeg,
+                          loadRaw,
+                          loadMag,
+                          kBootTightenLoadHigh,
+                          servoStillTightening ? 1 : 0,
+                          angleStalled ? 1 : 0,
+                          loadHigh ? 1 : 0);
+
+            if (servoStillTightening && angleStalled && loadHigh) {
+                holdServoAtCurrentPosition(pBus,
+                                           servoId,
+                                           currentAbs,
+                                           kBootTightenServoSpeed,
+                                           kBootTightenServoAcc);
+                const JointCalibrationConfig& cfg = g_jointCalibConfig[jointIndex];
+                JointCalibrationResult& out = g_jointCalibResult[jointIndex];
+                out.encoderMax = currentEncoder;
+                out.offset = out.encoderMax - cfg.angleScope + cfg.bottomReserved;
+                out.angleMax = cfg.angleScope - cfg.bottomReserved - cfg.topReserved;
+                out.success = true;
+                g_encoderOffsetManual[jointIndex] = out.offset;
+
+                const int32_t mappedCount = currentEncoder - out.offset;
+                const float mappedDeg = encoderDeltaToDeg(mappedCount);
+                Serial.printf("[BOOT TIGHTEN] TIGHT_FOUND M%02u J%02u abs=%ld win_abs=%ld win_deg=%.3f total_deg=%.3f rawLoad=%d load=%d\n",
+                              servoId - 1,
+                              jointIndex,
+                              (long)currentAbs,
+                              (long)windowAbsDelta,
+                              windowAngleDeltaDeg,
+                              totalAngleDeltaDeg,
+                              loadRaw,
+                              loadMag);
+                Serial.printf("[BOOT TIGHTEN] CALIB_RESULT J%02u encoderMax=%ld offset=%ld angleMax=%ld mappedDeg=%.3f\n",
+                              jointIndex,
+                              (long)out.encoderMax,
+                              (long)out.offset,
+                              (long)out.angleMax,
+                              mappedDeg);
+                return true;
+            }
+
+            windowStartAbs = currentAbs;
+            windowStartEncoder = currentEncoder;
+            windowStartMs = nowMs;
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(kBootTightenLoopMs));
+    }
+
+    const int32_t finalAbs = pBus->getAbsolutePosition(servoId);
+    holdServoAtCurrentPosition(pBus, servoId, finalAbs, kBootTightenServoSpeed, kBootTightenServoAcc);
+    Serial.printf("[BOOT TIGHTEN] stop: timeout M%02u J%02u abs=%ld\n",
+                  servoId - 1,
+                  jointIndex,
+                  (long)finalAbs);
     return false;
 }
 
 void taskServoCalibration(void* parameter) {
-    (void)parameter;
+    TaskSharedData_t* sharedData = (TaskSharedData_t*)parameter;
+
+    if (kBootTightenCalibrationEnable != 0) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        g_calibrationUIStatus = CALIB_STATUS_RUNNING;
+        Serial.printf("[BOOT TIGHTEN] enabled: trial joint J%02u\n", kBootTightenJointIndex);
+        const bool ok = runBootTightenCalibration(sharedData, kBootTightenJointIndex);
+        g_calibrationUIStatus = ok ? CALIB_STATUS_SUCCESS : CALIB_STATUS_FAILED;
+    } else {
+        // Current test stage: automatic calibration is disabled by default.
+        g_calibrationUIStatus = CALIB_STATUS_IDLE;
+    }
+    vTaskDelete(NULL);
+    return;
     // 当前测试阶段：自动标定任务占位关闭，避免后台自主运动影响联调。
     g_calibrationUIStatus = CALIB_STATUS_IDLE;
     vTaskDelete(NULL);
 }
-

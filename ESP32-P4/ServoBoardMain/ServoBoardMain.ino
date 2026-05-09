@@ -1,3 +1,5 @@
+#include <FFat.h>
+
 #include <Arduino.h>
 #include "SystemTask.h"
 

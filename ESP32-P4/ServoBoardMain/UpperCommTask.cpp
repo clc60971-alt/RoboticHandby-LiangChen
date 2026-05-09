@@ -2,11 +2,17 @@
 #include "CanCommTask.h"
 #include "TaskSharedData.h"
 #include "CalibrationTask.h"
+#include "AngleSolver.h"
+#include "pid.h"
 
 #include <math.h>
 #include <string.h>
 
 extern volatile uint8_t g_calibrationUIStatus;
+extern ServoBusManager servoBus0;
+extern ServoBusManager servoBus1;
+extern ServoBusManager servoBus2;
+extern ServoBusManager servoBus3;
 
 // UpperCommTask 模块职责：
 // 1) 解析上位机下行命令并更新共享控制状态；
@@ -25,7 +31,6 @@ extern volatile uint8_t g_calibrationUIStatus;
 #define PACKET_TYPE_FAULT_STATUS 0x07
 #define PACKET_TYPE_RELEASE_FAULT 0x08
 #define PACKET_TYPE_SERVO_RAW 0x09
-#define PACKET_TYPE_TACTILE 0x0A
 
 #define PROTOCOL_DISCONNECT_SENTINEL ((int16_t)0x7FFF)
 
@@ -41,6 +46,9 @@ extern volatile uint8_t g_calibrationUIStatus;
 #define CMD_MOTOR_POS_SWEEP 0xD2
 #define CMD_MOTOR_POS_ABS 0xD3
 #define CMD_TENDON_GUARD 0xD4
+#define CMD_PID_PARAMS 0xD5
+#define CMD_RESET_MOTOR_ABS 0xD6
+#define CMD_JOINT_PID_MASK 0xD7
 
 #define PROTO_ACK_STATUS_OK 0
 #define PROTO_ACK_STATUS_UNSUPPORTED_MODE 1
@@ -48,13 +56,55 @@ extern volatile uint8_t g_calibrationUIStatus;
 #define SENSOR_STREAM_MODE_LEGACY_U16_WRAP 0
 #define SENSOR_STREAM_MODE_SIGNED_I16 1
 
+// 置 1 时，禁用发往上位机的二进制串口协议包，只保留文本 Serial.println/printf 调试输出。
+// 适合当前这种“看 P4 舵机总线调试日志”的场景；调完后改回 0 恢复正常上位机通信。
+#ifndef UPPERCOMM_TEXT_DEBUG_ONLY
+#define UPPERCOMM_TEXT_DEBUG_ONLY 0
+#endif
+
 static const size_t kFloatPayloadBytes = ENCODER_TOTAL_NUM * sizeof(float);
+static const size_t kPidParamsPayloadBytes = 2 * PID_PARAMETER_NUM * sizeof(float);
 static const size_t kMotorPosPayloadBytes = SERVO_TOTAL_NUM * sizeof(uint16_t);
 static const size_t kTendonGuardPayloadBytes = ENCODER_TOTAL_NUM * 4;
 static const size_t kSerialRxBufferSize = 512;
 static const int32_t kEncoderModulo = 16384;
 static const uint32_t kFaultStatusHeartbeatMs = 200;
 static uint8_t g_sensorStreamMode = SENSOR_STREAM_MODE_SIGNED_I16;
+
+static ServoBusManager* getServoBusByIndex(uint8_t busIndex)
+{
+    switch (busIndex) {
+        case 0: return &servoBus0;
+        case 1: return &servoBus1;
+        case 2: return &servoBus2;
+        case 3: return &servoBus3;
+        default: return NULL;
+    }
+}
+
+static bool resetMotorAbsCounter(TaskSharedData_t* sharedData, uint8_t motorIndex)
+{
+    if (!sharedData || motorIndex >= SERVO_TOTAL_NUM) {
+        return false;
+    }
+
+    const MotorMapItem item = motorMap[motorIndex];
+    ServoBusManager* bus = getServoBusByIndex(item.busIndex);
+    if (!bus) {
+        return false;
+    }
+
+    bus->resetTurnCounter(item.servoID);
+    const int32_t rebasedAbs = bus->getAbsolutePosition(item.servoID);
+    sharedData->motorTargetRaw[motorIndex] = rebasedAbs;
+    sharedData->motorSweepTargetRaw[motorIndex] = rebasedAbs;
+    sharedData->motor_command_token++;
+    sharedData->motor_sweep_command_token++;
+    sharedData->motor_direct_command_generation++;
+    sharedData->motor_direct_command_source = MOTOR_DIRECT_SOURCE_ABSOLUTE;
+    sharedData->control_mode = CONTROL_MODE_DIRECT_MOTOR;
+    return true;
+}
 
 // 将 float 以大端字节序写入缓冲区（用于上行调试包）。
 static void appendFloatBigEndian(uint8_t* buffer, size_t* idx, float value)
@@ -104,7 +154,9 @@ static void sendProtoAckPacket(uint8_t cmd, uint8_t appliedMode, uint8_t status)
     buffer[idx++] = status;
     buffer[idx++] = PROTOCOL_TAIL;
     buffer[1] = (uint8_t)(idx - 2); // LEN = 类型字节 + 负载 + 尾字节
+#if !UPPERCOMM_TEXT_DEBUG_ONLY
     Serial.write(buffer, idx);
+#endif
 }
 
 // 上报伺服过载故障位图（0x07）。
@@ -122,7 +174,9 @@ static void sendFaultStatusPacket(uint32_t overloadFaultBitmap)
     buffer[idx++] = (uint8_t)(overloadFaultBitmap & 0xFF);
     buffer[idx++] = PROTOCOL_TAIL;
     buffer[1] = (uint8_t)(idx - 2); // LEN = 类型字节 + 负载 + 尾字节
+#if !UPPERCOMM_TEXT_DEBUG_ONLY
     Serial.write(buffer, idx);
+#endif
 }
 
 // 上报关节反绕故障位图（0x08）。
@@ -140,7 +194,9 @@ static void sendReleaseFaultPacket(uint32_t releaseFaultBitmap)
     buffer[idx++] = (uint8_t)(releaseFaultBitmap & 0xFF);
     buffer[idx++] = PROTOCOL_TAIL;
     buffer[1] = (uint8_t)(idx - 2); // LEN = 类型字节 + 负载 + 尾字节
+#if !UPPERCOMM_TEXT_DEBUG_ONLY
     Serial.write(buffer, idx);
+#endif
 }
 
 // 统一封装数据包发送入口：根据非空指针选择一种上行包类型。
@@ -149,7 +205,6 @@ static void sendDataPacket(ServoStatus_t* pServo,
                            ServoAngleData_t* pServoAngle,
                            ServoAngleData_t* pServoRaw,
                            ServoTelemetryData_t* pTelemetry,
-                           RemoteTactileData_t* pTactile,
                            JointDebugData_t* pJointDebug)
 {
     (void)pServo;
@@ -223,15 +278,6 @@ static void sendDataPacket(ServoStatus_t* pServo,
             buffer[idx++] = pTelemetry->onlineStatus[i];
         }
     }
-    else if (pTactile)
-    {
-        buffer[idx++] = PACKET_TYPE_TACTILE;
-        buffer[idx++] = pTactile->seq;
-        for (int i = 0; i < TACTILE_SUMMARY_BYTES; i++)
-        {
-            buffer[idx++] = pTactile->values[i];
-        }
-    }
     else if (pJointDebug)
     {
         buffer[idx++] = PACKET_TYPE_JOINT1_DEBUG;
@@ -254,7 +300,9 @@ static void sendDataPacket(ServoStatus_t* pServo,
 
     buffer[idx++] = PROTOCOL_TAIL;
     buffer[1] = (uint8_t)(idx - 2); // LEN = 类型字节 + 负载 + 尾字节
+#if !UPPERCOMM_TEXT_DEBUG_ONLY
     Serial.write(buffer, idx);
+#endif
 
     if (g_calibrationUIStatus != 0) {
         g_calibrationUIStatus = 0;
@@ -357,6 +405,37 @@ static void applyTendonGuardConfig(TaskSharedData_t* sharedData,
         sharedData->tendon_guard_sign[i] = (sign[i] < 0) ? -1 : 1;
         sharedData->tendon_guard_x1_abs[i] = clampServoAbsCommand(x1Abs[i]);
     }
+}
+
+static bool parsePidParamsPayload(const uint8_t* payload,
+                                  size_t payloadLen,
+                                  float outParams[2][PID_PARAMETER_NUM])
+{
+    if (!payload || !outParams) {
+        return false;
+    }
+    if (payloadLen < kPidParamsPayloadBytes) {
+        return false;
+    }
+    for (uint8_t loopIndex = 0; loopIndex < 2; loopIndex++)
+    {
+        for (uint8_t paramIndex = 0; paramIndex < PID_PARAMETER_NUM; paramIndex++)
+        {
+            const size_t offset =
+                ((size_t)loopIndex * PID_PARAMETER_NUM + paramIndex) * sizeof(float);
+            outParams[loopIndex][paramIndex] = decodeFloatLittleEndian(payload + offset);
+        }
+    }
+    return true;
+}
+
+static void cachePidParams(TaskSharedData_t* sharedData, float pidParams[2][PID_PARAMETER_NUM])
+{
+    if (!sharedData || !pidParams) {
+        return;
+    }
+    memcpy((void*)sharedData->pidParams, pidParams, sizeof(sharedData->pidParams));
+    sharedData->pid_params_update_token++;
 }
 
 // 写入目标关节角缓存（线程安全）。
@@ -469,8 +548,14 @@ static size_t getCommandPayloadLength(uint8_t cmd)
             return kMotorPosPayloadBytes;
         case CMD_TENDON_GUARD:
             return kTendonGuardPayloadBytes;
+        case CMD_PID_PARAMS:
+            return kPidParamsPayloadBytes;
+        case CMD_RESET_MOTOR_ABS:
+            return 1;
         case CMD_SENSOR_STREAM_MODE:
             return 1;
+        case CMD_JOINT_PID_MASK:
+            return 4;
         default:
             return (size_t)-1;
     }
@@ -531,6 +616,7 @@ static void handleParsedCommand(TaskSharedData_t* sharedData, const uint8_t* fra
         sharedData->motor_direct_command_source = MOTOR_DIRECT_SOURCE_NONE;
         sharedData->control_enabled = 0;
         sharedData->control_mode = CONTROL_MODE_JOINT;
+        sharedData->joint_pid_enable_mask = 0;
         sharedData->joint16_dual_feedback_fault = 0;
         sharedData->overload_fault_reset_token++;
         sharedData->reverse_release_fault_reset_token++;
@@ -596,6 +682,20 @@ static void handleParsedCommand(TaskSharedData_t* sharedData, const uint8_t* fra
         return;
     }
 
+    if (cmd == CMD_RESET_MOTOR_ABS)
+    {
+        uint8_t status = PROTO_ACK_STATUS_UNSUPPORTED_MODE;
+        uint8_t motorIndex = 0xFF;
+        if (frameLen >= 2) {
+            motorIndex = frame[1];
+            if (resetMotorAbsCounter(sharedData, motorIndex)) {
+                status = PROTO_ACK_STATUS_OK;
+            }
+        }
+        sendProtoAckPacket(CMD_RESET_MOTOR_ABS, motorIndex, status);
+        return;
+    }
+
     if (cmd == CMD_TENDON_GUARD)
     {
         uint8_t enabled[ENCODER_TOTAL_NUM] = {0};
@@ -603,6 +703,34 @@ static void handleParsedCommand(TaskSharedData_t* sharedData, const uint8_t* fra
         int16_t x1Abs[ENCODER_TOTAL_NUM] = {0};
         if (parseTendonGuardPayload(frame + 1, frameLen - 1, enabled, sign, x1Abs)) {
             applyTendonGuardConfig(sharedData, enabled, sign, x1Abs, ENCODER_TOTAL_NUM);
+        }
+        return;
+    }
+
+    if (cmd == CMD_JOINT_PID_MASK)
+    {
+        if (frameLen >= 5) {
+            uint32_t mask = 0;
+            mask |= ((uint32_t)frame[1] << 24);
+            mask |= ((uint32_t)frame[2] << 16);
+            mask |= ((uint32_t)frame[3] << 8);
+            mask |= (uint32_t)frame[4];
+            const uint32_t validMask =
+                (ENCODER_TOTAL_NUM >= 32) ? 0xFFFFFFFFUL : ((1UL << ENCODER_TOTAL_NUM) - 1UL);
+            sharedData->joint_pid_enable_mask = mask & validMask;
+            sendProtoAckPacket(CMD_JOINT_PID_MASK, 0, PROTO_ACK_STATUS_OK);
+        }
+        return;
+    }
+
+    if (cmd == CMD_PID_PARAMS)
+    {
+        float pidParams[2][PID_PARAMETER_NUM] = {{0}};
+        if (parsePidParamsPayload(frame + 1, frameLen - 1, pidParams)) {
+            cachePidParams(sharedData, pidParams);
+            sendProtoAckPacket(CMD_PID_PARAMS, 0, PROTO_ACK_STATUS_OK);
+        } else {
+            sendProtoAckPacket(CMD_PID_PARAMS, 0, PROTO_ACK_STATUS_UNSUPPORTED_MODE);
         }
         return;
     }
@@ -724,38 +852,31 @@ void taskUpperComm(void* parameter)
         }
 
         bool sentPacket = false;
+#if !UPPERCOMM_TEXT_DEBUG_ONLY
         if (xQueueReceive(sharedData->mappedAngleQueue, &mappedData, 0) == pdTRUE)
         {
-            sendDataPacket(NULL, &mappedData, NULL, NULL, NULL, NULL, NULL);
-            sentPacket = true;
-        }
-
-        RemoteTactileData_t tactileData;
-        if (sharedData->tactileQueue &&
-            xQueueReceive(sharedData->tactileQueue, &tactileData, 0) == pdTRUE)
-        {
-            sendDataPacket(NULL, NULL, NULL, NULL, NULL, &tactileData, NULL);
+            sendDataPacket(NULL, &mappedData, NULL, NULL, NULL, NULL);
             sentPacket = true;
         }
 
         JointDebugData_t jointDebugData;
         while (xQueueReceive(sharedData->jointDebugQueue, &jointDebugData, 0) == pdTRUE)
         {
-            sendDataPacket(NULL, NULL, NULL, NULL, NULL, NULL, &jointDebugData);
+            sendDataPacket(NULL, NULL, NULL, NULL, NULL, &jointDebugData);
             sentPacket = true;
         }
 
         ServoAngleData_t servoRawData;
         if (xQueueReceive(sharedData->servoRawQueue, &servoRawData, 0) == pdTRUE)
         {
-            sendDataPacket(NULL, NULL, NULL, &servoRawData, NULL, NULL, NULL);
+            sendDataPacket(NULL, NULL, NULL, &servoRawData, NULL, NULL);
             sentPacket = true;
         }
 
         ServoTelemetryData_t telemetryData;
         if (xQueueReceive(sharedData->servoTelemetryQueue, &telemetryData, 0) == pdTRUE)
         {
-            sendDataPacket(NULL, NULL, NULL, NULL, &telemetryData, NULL, NULL);
+            sendDataPacket(NULL, NULL, NULL, NULL, &telemetryData, NULL);
             sentPacket = true;
         }
 
@@ -763,14 +884,14 @@ void taskUpperComm(void* parameter)
         ServoAngleData_t servoAngleData;
         if (xQueueReceive(sharedData->servoAngleQueue, &servoAngleData, 0) == pdTRUE)
         {
-            sendDataPacket(NULL, NULL, &servoAngleData, NULL, NULL, NULL, NULL);
+            sendDataPacket(NULL, NULL, &servoAngleData, NULL, NULL, NULL);
             sentServoAngle = true;
             sentPacket = true;
         }
 
         if (!sentPacket && !sentServoAngle && g_calibrationUIStatus != 0)
         {
-            sendDataPacket(NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+            sendDataPacket(NULL, NULL, NULL, NULL, NULL, NULL);
         }
 
         const uint32_t nowMs = millis();
@@ -797,6 +918,24 @@ void taskUpperComm(void* parameter)
             lastReleaseFaultSentMs = nowMs;
             releaseFaultSentInitialized = true;
         }
+#else
+        while (xQueueReceive(sharedData->mappedAngleQueue, &mappedData, 0) == pdTRUE) {}
+        JointDebugData_t jointDebugData;
+        while (xQueueReceive(sharedData->jointDebugQueue, &jointDebugData, 0) == pdTRUE) {}
+        ServoAngleData_t servoRawData;
+        while (xQueueReceive(sharedData->servoRawQueue, &servoRawData, 0) == pdTRUE) {}
+        ServoTelemetryData_t telemetryData;
+        while (xQueueReceive(sharedData->servoTelemetryQueue, &telemetryData, 0) == pdTRUE) {}
+        ServoAngleData_t servoAngleData;
+        while (xQueueReceive(sharedData->servoAngleQueue, &servoAngleData, 0) == pdTRUE) {}
+        (void)sentPacket;
+        (void)lastFaultStatusSent;
+        (void)lastFaultStatusSentMs;
+        (void)faultStatusSentInitialized;
+        (void)lastReleaseFaultSent;
+        (void)lastReleaseFaultSentMs;
+        (void)releaseFaultSentInitialized;
+#endif
 
         vTaskDelay(pdMS_TO_TICKS(5));
     }
